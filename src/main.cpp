@@ -39,14 +39,14 @@ public:
 
     VkInstance m_instance{VK_NULL_HANDLE};
 
+    VkSurfaceKHR m_surface{VK_NULL_HANDLE};
+    VkSurfaceCapabilitiesKHR m_surfaceCaps{};
+
     VkPhysicalDevice m_physicalDevice{VK_NULL_HANDLE};
     uint32_t m_queueFamilyIdx{0};
 
     VkDevice m_device{VK_NULL_HANDLE};
     VkQueue m_deviceQueue{VK_NULL_HANDLE};
-
-    VkSurfaceKHR m_surface{VK_NULL_HANDLE};
-    VkSurfaceCapabilitiesKHR m_surfaceCaps{};
 
     struct Swapchain {
         VkSwapchainKHR handle{VK_NULL_HANDLE};
@@ -189,7 +189,7 @@ public:
     void createInstance(void) {
         VkApplicationInfo appInfo {
             .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            .pApplicationName = "How to Vulkan",
+            .pApplicationName = "Basic Vulkan",
             .apiVersion = VK_API_VERSION_1_4,
         };
 
@@ -197,7 +197,7 @@ public:
         char const* const* instanceExtensions = glfwGetRequiredInstanceExtensions(&instanceExtensionCount);
         
         constexpr uint32_t LAYER_COUNT{1};
-        constexpr std::array<char const*, LAYER_COUNT> instanceLayers{
+        constexpr std::array<char const*, LAYER_COUNT> instanceLayers {
             "VK_LAYER_KHRONOS_validation",
         };
 
@@ -215,75 +215,32 @@ public:
         chk(vkCreateInstance(&createInfo, nullptr, &m_instance));
     }
 
-    void selectPhysicalDevice(void) {
-        uint32_t deviceCount{0};
-        chk(vkEnumeratePhysicalDevices(m_instance, &deviceCount, nullptr));
-        std::vector<VkPhysicalDevice> physicalDeviceList{};
-        physicalDeviceList.resize(deviceCount);
-        chk(vkEnumeratePhysicalDevices(m_instance, &deviceCount, physicalDeviceList.data()));
+    std::optional<uint32_t> findQueueFamilyGraphicsAndPresentationSupport(const VkPhysicalDevice &physicalDevice) {
+        std::vector<VkQueueFamilyProperties2> queueFamilyProperties{};
+        uint32_t queueFamilyCount{0};
+        vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamilyCount, nullptr);
+        queueFamilyProperties.resize(queueFamilyCount);
 
-        bool didSelectPhysicalDevice{false};
-        for (uint32_t idx{0}; idx < deviceCount; ++idx) {
-            const auto &physicalDevice{physicalDeviceList[idx]};
+        for (auto &qProps : queueFamilyProperties) {
+            qProps.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        }
+        vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamilyCount, queueFamilyProperties.data());
 
-            VkPhysicalDeviceProperties2 devProps{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-            vkGetPhysicalDeviceProperties2(physicalDevice, &devProps);
+        for (uint32_t qIdx{0}; qIdx < queueFamilyCount; ++qIdx) {
+            const auto &qProps{queueFamilyProperties[qIdx]};
+            const auto qFlags{qProps.queueFamilyProperties.queueFlags};
+            const bool doesSupportGraphics{(qFlags & VK_QUEUE_GRAPHICS_BIT) != 0};
+            VkBool32 doesSupportPresentation{};
+            chk(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, qIdx, m_surface, &doesSupportPresentation));
+            const bool isQueueFamilyEligible{doesSupportGraphics && (doesSupportPresentation == VK_TRUE)};
 
-            std::vector<VkQueueFamilyProperties2> queueFamilyProperties{};
-            
-            if (devProps.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-                uint32_t queueFamilyCount{0};
-                vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamilyCount, nullptr);
-                queueFamilyProperties.clear();
-                queueFamilyProperties.resize(queueFamilyCount);
-                for (auto &qProps : queueFamilyProperties) {
-                    qProps.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
-                }
-                vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamilyCount, queueFamilyProperties.data());
-                bool didSelectQueueFamily{false};
-                for (uint32_t qIdx{0}; qIdx < queueFamilyCount; ++qIdx) {
-                    const bool isQueueFamilyEligible{
-                        checkQueueFamilySupportGraphicsAndPresentation(queueFamilyProperties, physicalDevice, qIdx)
-                    };
-                    if (isQueueFamilyEligible) {
-                        // @TODO Breaking after one queue family satisfies the constraints 
-                        didSelectQueueFamily = true;
-                        m_queueFamilyIdx = qIdx;
-                        break;
-                    }
-                }
-                
-                bool doesSupportReqdExtensions{false};
-                uint32_t devExtensionCount{0};
-                vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &devExtensionCount, nullptr);
-                std::vector<VkExtensionProperties> devExtensionProps(devExtensionCount);
-                vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &devExtensionCount, devExtensionProps.data());
-                for (const auto &devExt : devExtensionProps) {
-                    // @TODO Need to change this when other extensions are added 
-                    if (std::string_view{devExt.extensionName} == std::string_view{m_reqdDevExtensions[0]}) {
-                        doesSupportReqdExtensions = true;
-                        // @TODO Don't break unless all reqd extensions are supported 
-                        break;
-                    }
-                }
-
-                bool doesSupportReqdFeatures{checkPhysicalDeviceFeatures(physicalDevice)};
-                if (didSelectQueueFamily && doesSupportReqdExtensions && doesSupportReqdFeatures) {
-                    didSelectPhysicalDevice = true;
-                    m_physicalDevice = physicalDeviceList[idx];
-                    std::cout << "Found discrete GPU with graphics, presentation and swapchain extension support\n";
-                }
+            if (isQueueFamilyEligible) {
+                return qIdx;
             }
         }
-
-        // Select physical device at idx 0 and check if it supports graphics and presentation 
-        if (!didSelectPhysicalDevice) {
-            m_physicalDevice = physicalDeviceList[0];
-            m_queueFamilyIdx = 0;
-            std::cerr << "Selecting physical device at idx 0 and queue family at idx 0 without checking for presentation or graphics support\n";
-        }
-        chk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &m_surfaceCaps));
+        return std::optional<size_t>{};
     }
+
 
     // @TODO Connect this with the features being enabled when creating a logical device 
     bool checkPhysicalDeviceFeatures(const VkPhysicalDevice &physicalDevice) {
@@ -306,34 +263,109 @@ public:
 
         vkGetPhysicalDeviceFeatures2(physicalDevice, &vkFeatures);
 
-        bool areVk10FeaturesSupported{vkFeatures.features.samplerAnisotropy == VK_TRUE};
-        bool areVk11FeaturesSupported{vk11Features.shaderDrawParameters == VK_TRUE};
-        bool areVk12FeaturesSupported{
+        bool areVk10FeaturesSupported {vkFeatures.features.samplerAnisotropy == VK_TRUE};
+        bool areVk11FeaturesSupported {vk11Features.shaderDrawParameters == VK_TRUE};
+        bool areVk12FeaturesSupported {
             vk12Features.descriptorIndexing                        && 
             vk12Features.shaderSampledImageArrayNonUniformIndexing && 
             vk12Features.descriptorBindingVariableDescriptorCount  && 
             vk12Features.runtimeDescriptorArray                    &&
             vk12Features.bufferDeviceAddress
         };
-        bool areVk13FeaturesSupported{
+        bool areVk13FeaturesSupported {
             vk13Features.synchronization2 && vk13Features.dynamicRendering
         };
 
         return areVk10FeaturesSupported && areVk11FeaturesSupported && areVk12FeaturesSupported && areVk13FeaturesSupported;
     }
 
-    bool checkQueueFamilySupportGraphicsAndPresentation(const std::vector<VkQueueFamilyProperties2> &queueFamilyProperties, 
-                                                       const VkPhysicalDevice &physicalDevice,
-                                                       const uint32_t qIdx) {
-        const auto &qProps{queueFamilyProperties[qIdx]};
-        const auto queueCount{qProps.queueFamilyProperties.queueCount};
-        const auto qFlags{qProps.queueFamilyProperties.queueFlags};
-        const bool doesSupportGraphics{(qFlags & VK_QUEUE_GRAPHICS_BIT) != 0};
-        VkBool32 doesSupportPresentation{};
+    bool checkReqdExtensionSupport(const VkPhysicalDevice &physicalDevice) {
+        uint32_t devExtensionCount{0};
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &devExtensionCount, nullptr);
+        std::vector<VkExtensionProperties> devExtensionProps(devExtensionCount);
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &devExtensionCount, devExtensionProps.data());
 
-        chk(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, qIdx, m_surface, &doesSupportPresentation));
-        return doesSupportGraphics && (doesSupportPresentation == VK_TRUE);
+        bool doesSupportReqdExtensions{true};
+        for (const auto &curReqdExt : m_reqdDevExtensions) {
+            bool doesSupportCurExtension{false};
+            for (const auto &devExt : devExtensionProps) {
+                if (std::string_view{devExt.extensionName} == std::string_view{curReqdExt}) {
+                    doesSupportCurExtension = true;
+                }
+            }
+            if (!doesSupportCurExtension) {
+                doesSupportReqdExtensions = false;
+                break;
+            }
+        }
+        return doesSupportReqdExtensions;
     }
+
+    /**
+     * Check the GPUs for the following properties 
+     * 1. Has a queue family with both graphics and presentation capabilities 
+     * 2. Supports all the required extensions 
+     * 3. Has all the required features 
+     * Select the first discrete GPU that satisfies these properties. 
+     * If no such discrete GPU exists, select the first GPU that satisfies these properties 
+     */
+    void selectPhysicalDevice(void) {
+        uint32_t deviceCount{0};
+        chk(vkEnumeratePhysicalDevices(m_instance, &deviceCount, nullptr));
+        std::vector<VkPhysicalDevice> physicalDeviceList{};
+        physicalDeviceList.resize(deviceCount);
+        chk(vkEnumeratePhysicalDevices(m_instance, &deviceCount, physicalDeviceList.data()));
+
+        bool foundDiscreteGPU{false};
+        bool usingNonDiscreteGPU{false};
+        uint32_t nonDiscreteDevIdx{0};
+        uint32_t nonDiscreteQIdx{0};
+
+        for (uint32_t idx{0}; idx < deviceCount; ++idx) {
+            const auto &physicalDevice{physicalDeviceList[idx]};
+
+            VkPhysicalDeviceProperties2 devProps{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            vkGetPhysicalDeviceProperties2(physicalDevice, &devProps);
+
+            const auto qIdx{findQueueFamilyGraphicsAndPresentationSupport(physicalDevice)};
+            if (!qIdx.has_value()) {
+                continue;
+            }
+            
+            bool doesSupportReqdExtensions{checkReqdExtensionSupport(physicalDevice)};
+            bool doesSupportReqdFeatures{checkPhysicalDeviceFeatures(physicalDevice)};
+            bool isDiscreteGpu{devProps.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU};
+            if (doesSupportReqdExtensions && doesSupportReqdFeatures) {
+                if (isDiscreteGpu) {
+                    m_physicalDevice = physicalDeviceList[idx];
+                    m_queueFamilyIdx = qIdx.value();
+                    std::cout << "Selecting the first satisfactory discrete GPU\n";
+                    foundDiscreteGPU = true;
+                    usingNonDiscreteGPU = false;
+                    break; // Exiting the search once the first appropriate discrete GPU is found
+                }
+                else if (!usingNonDiscreteGPU) {
+                    // Save the first non discrete GPU values and continue the search 
+                    usingNonDiscreteGPU = true;
+                    nonDiscreteDevIdx = idx;
+                    nonDiscreteQIdx = qIdx.value();
+                }
+            }
+        }
+
+        if (usingNonDiscreteGPU) {
+            m_physicalDevice = physicalDeviceList[nonDiscreteDevIdx];
+            m_queueFamilyIdx = nonDiscreteQIdx;
+            std::cerr << "Selecting the first satisfactory non discrete physical device\n";
+        }
+        else if (!foundDiscreteGPU) {
+            // None of the GPUs satisfy the requirements 
+            throw std::runtime_error("Unable to find any satisfactory physical device\n");
+        }
+
+        chk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &m_surfaceCaps));
+    }
+
 
     void createLogicalDevice(void) {
         VkPhysicalDeviceVulkan11Features vk11Features {
@@ -559,7 +591,7 @@ public:
          * FIXED FUNCTION DESCRIPTION 
          */
         VkVertexInputBindingDescription bindingDesc{Vertex::getBindingDescription()};
-        std::array<VkVertexInputAttributeDescription, 2> attribDesc{
+        std::array<VkVertexInputAttributeDescription, 2> attribDesc {
             Vertex::getAttributeDescription()
         };
         VkPipelineVertexInputStateCreateInfo vertexInputInfo {
@@ -574,7 +606,7 @@ public:
             //.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
             .topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
         };
-        VkViewport viewport{
+        VkViewport viewport {
             .x = 0,
             .y = 0,
             .width  = static_cast<float>(m_swapchain.extent.width), 
@@ -582,7 +614,7 @@ public:
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
-        VkRect2D scissor{
+        VkRect2D scissor {
             .offset = VkOffset2D{0, 0},
             .extent = m_swapchain.extent,
         };
