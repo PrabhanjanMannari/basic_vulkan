@@ -12,6 +12,7 @@
 
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_core.h>
+#define VMA_IMPLEMENTATION
 #include <vma/vk_mem_alloc.h>
 
 #define GLFW_INCLUDE_VULKAN
@@ -57,10 +58,21 @@ public:
     };
     Swapchain m_swapchain{};
 
-    VkImage m_depthImage{VK_NULL_HANDLE};
-    VkFormat m_depthFormat{VK_FORMAT_D32_SFLOAT_S8_UINT};
-    VkDeviceMemory m_depthImageMemory{VK_NULL_HANDLE};
-    VkImageView m_depthImageView{VK_NULL_HANDLE};
+    VmaAllocator m_vmaAllocator{VK_NULL_HANDLE};
+
+    struct Image {
+        VkImage handle{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE};
+        VkFormat format{VK_FORMAT_D32_SFLOAT_S8_UINT};
+        VkImageView view{VK_NULL_HANDLE};
+
+        void reset(VkDevice device, VmaAllocator allocator) {
+            vkDestroyImageView(device, view, nullptr);
+            vmaDestroyImage(allocator, handle, allocation);
+        }
+    };
+
+    Image m_depthImage{};
 
     VkDescriptorSetLayout m_descriptorSetLayout{VK_NULL_HANDLE};
     VkPipelineLayout m_graphicsPipelineLayout{VK_NULL_HANDLE};
@@ -213,6 +225,10 @@ public:
         };
 
         chk(vkCreateInstance(&createInfo, nullptr, &m_instance));
+    }
+
+    void createSurface(void) {
+        chk(glfwCreateWindowSurface(m_instance, m_win, nullptr, &m_surface));
     }
 
     std::optional<uint32_t> findQueueFamilyGraphicsAndPresentationSupport(const VkPhysicalDevice &physicalDevice) {
@@ -416,10 +432,20 @@ public:
     }
 
     void setupVma(void) {
-    }
-
-    void createSurface(void) {
-        chk(glfwCreateWindowSurface(m_instance, m_win, nullptr, &m_surface));
+        VmaVulkanFunctions vkFunctions {
+            .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
+            .vkGetDeviceProcAddr   = vkGetDeviceProcAddr, 
+            .vkCreateImage         = vkCreateImage,
+        };
+        VmaAllocatorCreateInfo allocatorCreateInfo {
+            .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+            .physicalDevice = m_physicalDevice, 
+            .device = m_device, 
+            .pVulkanFunctions = &vkFunctions, 
+            .instance = m_instance, 
+            .vulkanApiVersion =  VK_API_VERSION_1_4,
+        };
+        chk(vmaCreateAllocator(&allocatorCreateInfo, &m_vmaAllocator));
     }
 
     void createSwapchain(void) {
@@ -486,7 +512,7 @@ public:
             throw std::runtime_error("Unable to open shader file at: " + filename);
         }
 
-        std::vector<char> shaderBytecode{
+        std::vector<char> shaderBytecode {
             std::istreambuf_iterator<char>{file},
             std::istreambuf_iterator<char>{}
         };
@@ -512,14 +538,14 @@ public:
         VkFormatProperties2 formatProperties {
             .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
         };
-        vkGetPhysicalDeviceFormatProperties2(m_physicalDevice, m_depthFormat, &formatProperties);
+        vkGetPhysicalDeviceFormatProperties2(m_physicalDevice, m_depthImage.format, &formatProperties);
         if ( !(formatProperties.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ){
             throw std::runtime_error("Depth attachment specified is not supported");
         }
         VkImageCreateInfo createInfo {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D, 
-            .format = m_depthFormat, 
+            .format = m_depthImage.format, 
             .extent = VkExtent3D {
                 .width = m_swapchain.extent.width, 
                 .height = m_swapchain.extent.height,
@@ -532,30 +558,24 @@ public:
             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
-        chk(vkCreateImage(m_device, &createInfo, nullptr, &m_depthImage));
-
-        VkMemoryRequirements imgMemoryRequirements {};
-        vkGetImageMemoryRequirements(m_device, m_depthImage, &imgMemoryRequirements);
-        VkMemoryAllocateInfo allocInfo {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 
-            .allocationSize = imgMemoryRequirements.size,
-            .memoryTypeIndex = findMemoryType(imgMemoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        VmaAllocationCreateInfo allocInfo {
+            .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT, 
+            .usage = VMA_MEMORY_USAGE_AUTO,
         };
-        chk(vkAllocateMemory(m_device, &allocInfo, nullptr, &m_depthImageMemory));
-        vkBindImageMemory(m_device, m_depthImage, m_depthImageMemory, 0);
+        chk(vmaCreateImage(m_vmaAllocator, &createInfo, &allocInfo, &m_depthImage.handle, &m_depthImage.allocation, nullptr));
 
         VkImageViewCreateInfo viewCreateInfo {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-            .image = m_depthImage,
+            .image = m_depthImage.handle,
             .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = m_depthFormat,
+            .format = m_depthImage.format,
             .subresourceRange = {
                 .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, 
                 .levelCount = 1,
                 .layerCount = 1,
             },
         };
-        chk(vkCreateImageView(m_device, &viewCreateInfo, nullptr, &m_depthImageView));
+        chk(vkCreateImageView(m_device, &viewCreateInfo, nullptr, &m_depthImage.view));
     }
 
     void createGraphicsPipeline(void) {
@@ -671,7 +691,7 @@ public:
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
             .colorAttachmentCount = 1, 
             .pColorAttachmentFormats = &m_swapchain.format,
-            .depthAttachmentFormat = m_depthFormat,
+            .depthAttachmentFormat = m_depthImage.format,
         };
 
 
@@ -946,7 +966,7 @@ public:
             VK_IMAGE_ASPECT_COLOR_BIT
         );
         transitionImageLayout(
-            m_depthImage, 
+            m_depthImage.handle, 
             VK_PIPELINE_STAGE_2_NONE,
             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, 
             VK_ACCESS_2_NONE,
@@ -973,7 +993,7 @@ public:
         };
         VkRenderingAttachmentInfo depthAttachmentInfo {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = m_depthImageView, 
+            .imageView = m_depthImage.view, 
             .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -1190,9 +1210,9 @@ public:
         m_indexBuffer.reset();
         m_uniformBuffer.reset();
 
-        vkFreeMemory(m_device, m_depthImageMemory, nullptr);
-        vkDestroyImageView(m_device, m_depthImageView, nullptr);
-        vkDestroyImage(m_device, m_depthImage, nullptr);
+        m_depthImage.reset(m_device, m_vmaAllocator);
+
+        vmaDestroyAllocator(m_vmaAllocator);
 
         vkDestroyDescriptorPool(m_device, m_descriptorPool, nullptr);
 
