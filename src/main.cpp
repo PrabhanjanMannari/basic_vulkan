@@ -74,6 +74,16 @@ public:
 
     Image m_depthImage{};
 
+    struct StaticBuffer {
+        VkBuffer handle{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE}; 
+
+        void reset(VmaAllocator allocator) {
+            vmaDestroyBuffer(allocator, handle, allocation);
+        }
+    };
+    StaticBuffer m_vertexBuffer{};
+
     VkDescriptorSetLayout m_descriptorSetLayout{VK_NULL_HANDLE};
     VkPipelineLayout m_graphicsPipelineLayout{VK_NULL_HANDLE};
     VkPipeline m_graphicsPipeline{VK_NULL_HANDLE};
@@ -124,8 +134,6 @@ public:
         }
     };
 
-    AllocatedBuffer m_vertexBuffer{VK_NULL_HANDLE};
-    AllocatedBuffer m_indexBuffer{VK_NULL_HANDLE};
     AllocatedBuffer m_uniformBuffer{VK_NULL_HANDLE};
 
     VkDescriptorPool m_descriptorPool{VK_NULL_HANDLE};
@@ -752,31 +760,7 @@ public:
         throw std::runtime_error("Unable to find suitable memory for buffer");
     }
 
-    AllocatedBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlagBits usage, VkMemoryPropertyFlags properties) {
-        AllocatedBuffer buffer{m_device};
-        VkBufferCreateInfo bufInfo {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = size,
-            .usage = usage, 
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        chk(vkCreateBuffer(m_device, &bufInfo, nullptr, &buffer.handle));
-
-        VkMemoryRequirements memRequirements{}; 
-        vkGetBufferMemoryRequirements(m_device, buffer.handle, &memRequirements);
-        VkMemoryAllocateInfo allocInfo {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = memRequirements.size,
-            .memoryTypeIndex = 
-                findMemoryType(memRequirements.memoryTypeBits, properties),
-        };
-        chk(vkAllocateMemory(m_device, &allocInfo, nullptr, &buffer.memory));
-
-        vkBindBufferMemory(m_device, buffer.handle, buffer.memory, 0);
-        return buffer; //@TODO Check if this supports NRVO
-    }
-
-    void copyBuffer(AllocatedBuffer &src, AllocatedBuffer &dst, VkDeviceSize size) {
+    void copyBuffer(StaticBuffer &src, StaticBuffer &dst, VkDeviceSize size) {
         VkCommandBufferAllocateInfo allocInfo {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = m_commandPool,
@@ -806,49 +790,71 @@ public:
         chk(vkQueueWaitIdle(m_deviceQueue)); 
     }
 
+
+    AllocatedBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlagBits usage, VkMemoryPropertyFlags properties) {
+        AllocatedBuffer buffer{m_device};
+        VkBufferCreateInfo bufInfo {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = size,
+            .usage = usage, 
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        chk(vkCreateBuffer(m_device, &bufInfo, nullptr, &buffer.handle));
+
+        VkMemoryRequirements memRequirements{}; 
+        vkGetBufferMemoryRequirements(m_device, buffer.handle, &memRequirements);
+        VkMemoryAllocateInfo allocInfo {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = memRequirements.size,
+            .memoryTypeIndex = 
+                findMemoryType(memRequirements.memoryTypeBits, properties),
+        };
+        chk(vkAllocateMemory(m_device, &allocInfo, nullptr, &buffer.memory));
+
+        vkBindBufferMemory(m_device, buffer.handle, buffer.memory, 0);
+        return buffer; //@TODO Check if this supports NRVO
+    }
+
     void createVertexBuffer(void) {
         m_vertices = readPointCloud("assets/pointcloud");
         VkDeviceSize bufferSize{sizeof(m_vertices) * m_vertices.size()};
-        AllocatedBuffer stagingBuffer {
+        AllocatedBuffer stagingBuf {
             createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
         };
 
-        m_vertexBuffer = std::move(
-                createBuffer(bufferSize, 
-                             static_cast<VkBufferUsageFlagBits>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), 
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                )
-        );
+        StaticBuffer stagingBuffer{};
+        VkBufferCreateInfo stagingBufferCreateInfo {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = bufferSize,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VmaAllocationCreateInfo stagingAllocationCreateInfo {
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, 
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+        VmaAllocationInfo stagingAllocationInfo{};
+        chk(vmaCreateBuffer(m_vmaAllocator, &stagingBufferCreateInfo, &stagingAllocationCreateInfo, &stagingBuffer.handle, &stagingBuffer.allocation, &stagingAllocationInfo));
+
+        VkBufferCreateInfo vertexBufferCreateInfo {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = bufferSize,
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VmaAllocationCreateInfo vertexBufferAllocationCreateInfo {
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+        chk(vmaCreateBuffer(m_vmaAllocator, &vertexBufferCreateInfo, &vertexBufferAllocationCreateInfo, &m_vertexBuffer.handle, &m_vertexBuffer.allocation, nullptr));
+
 
         /** FILL THE VERTICES INTO THE BUFFER */
-        void* dataStaging{}; /** @TODO Use std::vector<std::byte> ?? */
-        chk(vkMapMemory(m_device, stagingBuffer.memory, 0, bufferSize, 0, &dataStaging));
-        std::memcpy(dataStaging, m_vertices.data(), bufferSize);
-        vkUnmapMemory(m_device, stagingBuffer.memory);
+        std::memcpy(stagingAllocationInfo.pMappedData, m_vertices.data(), bufferSize);
+        vmaFlushAllocation(m_vmaAllocator, stagingBuffer.allocation, 0, bufferSize);
 
         copyBuffer(stagingBuffer, m_vertexBuffer, bufferSize);
-    }
 
-    void createIndexBuffer(void) {
-        VkDeviceSize bufferSize{sizeof(uint16_t) * m_indices.size()};
-
-        AllocatedBuffer stagingBuffer {
-            createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        };
-
-        m_indexBuffer = std::move(
-                createBuffer(bufferSize, 
-                             static_cast<VkBufferUsageFlagBits>(VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), 
-                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                )
-        );
-
-        /** FILL THE VERTICES INTO THE BUFFER */
-        chk(vkMapMemory(stagingBuffer.associatedDevice, stagingBuffer.memory, 0, bufferSize, 0, &stagingBuffer.mappedData));
-        std::memcpy(stagingBuffer.mappedData, m_indices.data(), bufferSize); 
-        // Memory is unmapped automatically during AllocatedBuffer destruction 
-        
-        copyBuffer(stagingBuffer, m_indexBuffer, bufferSize);
+        stagingBuffer.reset(m_vmaAllocator);
     }
 
     void createUniformBuffer(void) {
@@ -1017,7 +1023,6 @@ public:
         vkCmdBindPipeline(m_commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipeline);
         VkDeviceSize vBufOffset{0};
         vkCmdBindVertexBuffers(m_commandBuffer, 0, 1, &m_vertexBuffer.handle, &vBufOffset);
-        vkCmdBindIndexBuffer(m_commandBuffer, m_indexBuffer.handle, 0, VK_INDEX_TYPE_UINT16);
         vkCmdBindDescriptorSets(m_commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_graphicsPipelineLayout, 0, 1, &m_descriptorSet, 0, nullptr);
         /**
          * @TODO: 
@@ -1039,7 +1044,6 @@ public:
         vkCmdSetScissor(m_commandBuffer, 0, 1, &scissor);
 
         vkCmdDraw(m_commandBuffer, static_cast<uint32_t>(m_vertices.size()), 1, 0, 0);
-        //vkCmdDrawIndexed(m_commandBuffer, static_cast<uint32_t>(m_indices.size()), 1, 0, 0, 0);
         vkCmdEndRendering(m_commandBuffer);
 
         transitionImageLayout(
@@ -1184,7 +1188,6 @@ public:
         createCommandPool();
         createCommandBuffer();
         createVertexBuffer();
-        createIndexBuffer();
         createUniformBuffer();
         createDescriptorPool();
         createDescriptorSets();
@@ -1206,8 +1209,7 @@ public:
         vkDestroyFence(m_device, m_drawFence, nullptr);
 
         /** Buffers and Images */
-        m_vertexBuffer.reset();
-        m_indexBuffer.reset();
+        m_vertexBuffer.reset(m_vmaAllocator);
         m_uniformBuffer.reset();
 
         m_depthImage.reset(m_device, m_vmaAllocator);
