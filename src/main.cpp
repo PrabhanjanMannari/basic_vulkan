@@ -84,57 +84,20 @@ public:
     };
     StaticBuffer m_vertexBuffer{};
 
+    struct UpdateBuffer {
+        VkBuffer handle{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE}; 
+        VmaAllocationInfo allocInfo{};
+
+        void reset(VmaAllocator allocator) {
+            vmaDestroyBuffer(allocator, handle, allocation);
+        }
+    };
+    UpdateBuffer m_uniformBuffer{};
+
     VkDescriptorSetLayout m_descriptorSetLayout{VK_NULL_HANDLE};
     VkPipelineLayout m_graphicsPipelineLayout{VK_NULL_HANDLE};
     VkPipeline m_graphicsPipeline{VK_NULL_HANDLE};
-
-    struct AllocatedBuffer {
-        VkDevice associatedDevice{VK_NULL_HANDLE};
-        VkDeviceMemory memory{VK_NULL_HANDLE};
-        VkBuffer handle{VK_NULL_HANDLE};
-        void *mappedData{nullptr};
-
-        AllocatedBuffer(VkDevice associatedDevice)
-            : associatedDevice{associatedDevice}, memory{VK_NULL_HANDLE}, handle{VK_NULL_HANDLE}, mappedData{nullptr} {}
-
-        ~AllocatedBuffer(void) {
-           reset(); 
-        }
-
-        AllocatedBuffer(const AllocatedBuffer &buffer) = delete;
-        AllocatedBuffer& operator=(const AllocatedBuffer &buffer) = delete;
-
-        AllocatedBuffer(AllocatedBuffer &&buffer) noexcept {
-            associatedDevice = std::exchange(buffer.associatedDevice, VK_NULL_HANDLE);
-            memory = std::exchange(buffer.memory, VK_NULL_HANDLE);
-            handle = std::exchange(buffer.handle, VK_NULL_HANDLE); 
-            mappedData = std::exchange(buffer.mappedData, nullptr);
-        }
-        AllocatedBuffer& operator=(AllocatedBuffer &&buffer) {
-            reset();
-            associatedDevice = std::exchange(buffer.associatedDevice, VK_NULL_HANDLE);
-            memory = std::exchange(buffer.memory, VK_NULL_HANDLE);
-            handle = std::exchange(buffer.handle, VK_NULL_HANDLE); 
-            mappedData = std::exchange(buffer.mappedData, nullptr);
-            return *this;
-        }
-
-        void reset() {
-            if (mappedData != nullptr) {
-                vkUnmapMemory(associatedDevice, memory);
-            }
-            if (memory != VK_NULL_HANDLE && handle != VK_NULL_HANDLE) {
-                vkFreeMemory(associatedDevice, memory, nullptr);
-                vkDestroyBuffer(associatedDevice, handle, nullptr);
-            }
-            mappedData = nullptr;
-            handle = VK_NULL_HANDLE;
-            memory = VK_NULL_HANDLE;
-            associatedDevice = VK_NULL_HANDLE;
-        }
-    };
-
-    AllocatedBuffer m_uniformBuffer{VK_NULL_HANDLE};
 
     VkDescriptorPool m_descriptorPool{VK_NULL_HANDLE};
     VkDescriptorSet m_descriptorSet{VK_NULL_HANDLE};
@@ -790,37 +753,9 @@ public:
         chk(vkQueueWaitIdle(m_deviceQueue)); 
     }
 
-
-    AllocatedBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlagBits usage, VkMemoryPropertyFlags properties) {
-        AllocatedBuffer buffer{m_device};
-        VkBufferCreateInfo bufInfo {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = size,
-            .usage = usage, 
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        chk(vkCreateBuffer(m_device, &bufInfo, nullptr, &buffer.handle));
-
-        VkMemoryRequirements memRequirements{}; 
-        vkGetBufferMemoryRequirements(m_device, buffer.handle, &memRequirements);
-        VkMemoryAllocateInfo allocInfo {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = memRequirements.size,
-            .memoryTypeIndex = 
-                findMemoryType(memRequirements.memoryTypeBits, properties),
-        };
-        chk(vkAllocateMemory(m_device, &allocInfo, nullptr, &buffer.memory));
-
-        vkBindBufferMemory(m_device, buffer.handle, buffer.memory, 0);
-        return buffer; //@TODO Check if this supports NRVO
-    }
-
     void createVertexBuffer(void) {
         m_vertices = readPointCloud("assets/pointcloud");
         VkDeviceSize bufferSize{sizeof(m_vertices) * m_vertices.size()};
-        AllocatedBuffer stagingBuf {
-            createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        };
 
         StaticBuffer stagingBuffer{};
         VkBufferCreateInfo stagingBufferCreateInfo {
@@ -859,10 +794,22 @@ public:
 
     void createUniformBuffer(void) {
         VkDeviceSize bufferSize{sizeof(UniformBufferObject)};
-        m_uniformBuffer = std::move(
-            createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        );
-        vkMapMemory(m_uniformBuffer.associatedDevice, m_uniformBuffer.memory, 0, bufferSize, 0, &m_uniformBuffer.mappedData);
+
+        VkBufferCreateInfo bufferCreateInfo {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = bufferSize, 
+            .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VmaAllocationCreateInfo allocationCreateInfo {
+            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+            .usage = VMA_MEMORY_USAGE_AUTO,
+        };
+
+        chk(vmaCreateBuffer(m_vmaAllocator, &bufferCreateInfo, &allocationCreateInfo, &m_uniformBuffer.handle, &m_uniformBuffer.allocation, &m_uniformBuffer.allocInfo));
+#ifdef NDEBUG
+        assert(m_uniformBuffer.allocInfo.pMappedData != nullptr);
+#endif 
     }
 
     void createDescriptorPool(void) {
@@ -1111,7 +1058,7 @@ public:
 
         ubo.proj = glm::perspective(fovY, aspect, n, f);
 
-        std::memcpy(m_uniformBuffer.mappedData, &ubo, sizeof(ubo));
+        std::memcpy(m_uniformBuffer.allocInfo.pMappedData, &ubo, sizeof(ubo));
     }
 
     void drawFrame(void) {
@@ -1210,7 +1157,7 @@ public:
 
         /** Buffers and Images */
         m_vertexBuffer.reset(m_vmaAllocator);
-        m_uniformBuffer.reset();
+        m_uniformBuffer.reset(m_vmaAllocator);
 
         m_depthImage.reset(m_device, m_vmaAllocator);
 
